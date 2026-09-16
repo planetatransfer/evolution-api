@@ -1,5 +1,9 @@
 // Import this first from sentry instrument!
 import '@utils/instrumentSentry';
+// PLANETA · logo depois do Sentry, para o filtro ficar POR FORA de qualquer
+// console que ele envolva: a sessão Signal (com chave privada) não chega nem
+// ao log nem a um breadcrumb. Ver o arquivo.
+import '@utils/silenciarChavesDoSignal';
 
 // Now import other modules
 import { ProviderFiles } from '@api/provider/sessions';
