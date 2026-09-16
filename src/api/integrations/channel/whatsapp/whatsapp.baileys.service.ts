@@ -3819,10 +3819,16 @@ export class BaileysStartupService extends ChannelStartupService {
 
       const skipped = (data?.readMessages?.length ?? 0) - keys.length;
 
-      // 1) Recibo · pinta o tique azul para QUEM MANDOU. Nao encosta no aparelho do dono.
+      // 1) Recibo · pinta o tique azul para quem mandou E, saindo no endereco certo
+      // (@lid no proprio @lid, grupo com participant), o WhatsApp o repassa aos outros
+      // aparelhos do dono: e isto que apaga a bolinha de mensagem nova no celular.
+      // Medido em 16/09/2026 com a escrita de app state bloqueada. O comentario antigo
+      // dizia que o recibo nao encostava no aparelho do dono, e estava errado.
       if (keys.length > 0) await this.client.readMessages(keys);
 
-      // 2) Mutacao de app state · e so isto que zera o contador no celular pareado.
+      // 2) Mutacao de app state · e o que apaga a marca MANUAL de nao lida quando nao ha
+      // mensagem nova (o recibo cobre mensagens, a marca e da conversa). Desligada por
+      // MARKREAD_APPSTATE; ligar e experimento separado (ver a imagem G).
       const chats: any[] = [];
       let n = 0;
       for (const remoteJid of conversas) {
