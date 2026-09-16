@@ -694,9 +694,12 @@ export class BaileysStartupService extends ChannelStartupService {
       // verificado" · e e esse estado que serviria de base para os patches que o
       // Baileys escreve no servidor. No rc14 ligar e barato: registro ruim e
       // pulado e a colecao pede snapshot novo.
-      // PLANETA · no rc.9 esta opcao NAO existe (a versao crava validateMacs=true no
-      // decode e ignora a config). Fica fora para nao virar campo morto no socket.
-      // Ver a imagem B, onde ela e obrigatoria por causa do rc14.
+      // PLANETA · CORRECAO de 16/09/2026: o rc.9 RESPEITA esta opcao
+      // (lib/Socket/chats.js:408 e :416), e o default dele e { patch:false,
+      // snapshot:false }. Com a chave do app state consertada (imagem G) o gateway
+      // passa a decifrar a colecao de verdade, e estado nao verificado nao pode
+      // entrar: um snapshot aceito sem MAC manda leitura/marca de TODAS as conversas.
+      appStateMacVerification: { patch: true, snapshot: true },
       patchMessageBeforeSending(message) {
         if (
           message.deviceSentMessage?.message?.listMessage?.listType === proto.Message.ListMessage.ListType.PRODUCT_LIST
@@ -4096,6 +4099,12 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   public async archiveChat(data: ArchiveChatDto) {
+    // PLANETA · escrita de app state so com MARKREAD_APPSTATE ligado (16/09/2026).
+    // Com a chave consertada (imagem G) esta chamada deixaria de ser inocua, e uma
+    // escrita de app state derrubou a sessao no rc14 (conflict/device_removed).
+    if (!appStateLigado()) {
+      throw new BadRequestException('escrita de app state desligada (MARKREAD_APPSTATE=off)');
+    }
     try {
       let last_message = data.lastMessage;
       let number = data.chat;
@@ -4128,6 +4137,12 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   public async markChatUnread(data: MarkChatUnreadDto) {
+    // PLANETA · escrita de app state so com MARKREAD_APPSTATE ligado (16/09/2026).
+    // Com a chave consertada (imagem G) esta chamada deixaria de ser inocua, e uma
+    // escrita de app state derrubou a sessao no rc14 (conflict/device_removed).
+    if (!appStateLigado()) {
+      throw new BadRequestException('escrita de app state desligada (MARKREAD_APPSTATE=off)');
+    }
     try {
       let last_message = data.lastMessage;
       let number = data.chat;
@@ -4424,6 +4439,12 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   public async updateProfileName(name: string) {
+    // PLANETA · escrita de app state so com MARKREAD_APPSTATE ligado (16/09/2026).
+    // Com a chave consertada (imagem G) esta chamada deixaria de ser inocua, e uma
+    // escrita de app state derrubou a sessao no rc14 (conflict/device_removed).
+    if (!appStateLigado()) {
+      throw new BadRequestException('escrita de app state desligada (MARKREAD_APPSTATE=off)');
+    }
     try {
       await this.client.updateProfileName(name);
 
@@ -4643,6 +4664,12 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   public async handleLabel(data: HandleLabelDto) {
+    // PLANETA · escrita de app state so com MARKREAD_APPSTATE ligado (16/09/2026).
+    // Com a chave consertada (imagem G) esta chamada deixaria de ser inocua, e uma
+    // escrita de app state derrubou a sessao no rc14 (conflict/device_removed).
+    if (!appStateLigado()) {
+      throw new BadRequestException('escrita de app state desligada (MARKREAD_APPSTATE=off)');
+    }
     const whatsappContact = await this.whatsappNumber({ numbers: [data.number] });
     if (whatsappContact.length === 0) {
       throw new NotFoundException('Number not found');

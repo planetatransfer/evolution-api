@@ -61,7 +61,11 @@ export async function useMultiFileAuthStateRedisDb(
             ids.map(async (id) => {
               let value = await readData(`${type}-${id}`);
               if (type === 'app-state-sync-key' && value) {
-                value = proto.Message.AppStateSyncKeyData.create(value);
+                // PLANETA · fromObject, como o Baileys original. O valor volta do JSON com
+                // keyData em base64 (o toJSON do protobuf roda antes do replacer), e o
+                // create copiava o texto sem converter: a chave de 32 bytes virava 0 bytes
+                // no HKDF e o app state inteiro ficava indecifravel (16/09/2026).
+                value = proto.Message.AppStateSyncKeyData.fromObject(value);
               }
 
               data[id] = value;
