@@ -694,7 +694,9 @@ export class BaileysStartupService extends ChannelStartupService {
       // verificado" · e e esse estado que serviria de base para os patches que o
       // Baileys escreve no servidor. No rc14 ligar e barato: registro ruim e
       // pulado e a colecao pede snapshot novo.
-      appStateMacVerification: { patch: true, snapshot: true },
+      // PLANETA · no rc.9 esta opcao NAO existe (a versao crava validateMacs=true no
+      // decode e ignora a config). Fica fora para nao virar campo morto no socket.
+      // Ver a imagem B, onde ela e obrigatoria por causa do rc14.
       patchMessageBeforeSending(message) {
         if (
           message.deviceSentMessage?.message?.listMessage?.listType === proto.Message.ListMessage.ListType.PRODUCT_LIST
