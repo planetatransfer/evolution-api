@@ -113,6 +113,7 @@ import makeWASocket, {
   isJidBroadcast,
   isJidGroup,
   isJidNewsletter,
+  isLidUser,
   isPnUser,
   jidNormalizedUser,
   makeCacheableSignalKeyStore,
@@ -674,6 +675,14 @@ export class BaileysStartupService extends ChannelStartupService {
       cachedGroupMetadata: this.getGroupMetadataCache,
       userDevicesCache: this.userDevicesCache,
       transactionOpts: { maxCommitRetries: 10, delayBetweenTriesMs: 3000 },
+      // PLANETA: o rc.9 cravava validateMacs=true no decode do snapshot e ignorava
+      // a config. O rc14 passa a RESPEITAR a config, cujo default e
+      // { patch:false, snapshot:false }. Sem esta linha, subir de versao troca
+      // "aborta a colecao" por "engole em silencio e persiste estado nao
+      // verificado" · e e esse estado que serviria de base para os patches que o
+      // Baileys escreve no servidor. No rc14 ligar e barato: registro ruim e
+      // pulado e a colecao pede snapshot novo.
+      appStateMacVerification: { patch: true, snapshot: true },
       patchMessageBeforeSending(message) {
         if (
           message.deviceSentMessage?.message?.listMessage?.listType === proto.Message.ListMessage.ListType.PRODUCT_LIST
@@ -781,17 +790,65 @@ export class BaileysStartupService extends ChannelStartupService {
         }
       >[],
     ) => {
+      // PLANETA · `unreadCount` neste evento carrega DUAS coisas no mesmo campo:
+      //   app state (Utils/chat-utils): 0 = lida no aparelho, -1 = marcada como
+      //     nao lida na mao, null = neutralizacao durante o history sync.
+      //   chegada de mensagem (Utils/process-message): objeto NOVO por mensagem,
+      //     (chat.unreadCount || 0) + 1, ou seja SEMPRE 1, e e DELTA, nao total.
+      // Quem sabe o total e updateChatUnreadMessages, que conta a tabela Message e
+      // roda ANTES no mesmo tick. Gravar positivo daqui sobrescreveria a contagem
+      // certa por 1 e faria o contador andar PARA TRAS.
+      const leituraDoAparelho = (bruto?: number | null): number | undefined => {
+        if (typeof bruto !== 'number') return undefined; // undefined e null nao falam de leitura
+        if (bruto === 0) return 0; // lida no celular
+        if (bruto < 0) return 1; // marcada como nao lida (sentinela, nunca gravar -1)
+        return undefined; // positivo e delta de chegada, nao e nosso
+      };
+
+      // NUNCA espalhar `...chat` aqui: `conditional` e FUNCAO e segura referencia
+      // para o BufferedEventData inteiro do history sync.
       const chatsRaw = chats.map((chat) => {
-        return { remoteJid: chat.id, instanceId: this.instanceId };
+        const leitura = leituraDoAparelho(chat.unreadCount);
+        return {
+          remoteJid: chat.id,
+          instanceId: this.instanceId,
+          ...(typeof chat.name === 'string' && chat.name.length > 0 ? { name: chat.name } : {}),
+          ...(leitura !== undefined ? { unreadMessages: leitura } : {}),
+          markedUnread: typeof chat.unreadCount === 'number' && chat.unreadCount < 0,
+          readByDevice: chat.unreadCount === 0,
+        };
       });
 
       this.sendDataWebhook(Events.CHATS_UPDATE, chatsRaw);
 
+      if (!this.configService.get<Database>('DATABASE').SAVE_DATA.CHATS) return;
+
       for (const chat of chats) {
-        await this.prismaRepository.chat.updateMany({
-          where: { instanceId: this.instanceId, remoteJid: chat.id, name: chat.name },
-          data: { remoteJid: chat.id },
-        });
+        if (!chat.id) continue;
+
+        const leitura = leituraDoAparelho(chat.unreadCount);
+        const data: { name?: string; unreadMessages?: number } = {};
+
+        if (typeof chat.name === 'string' && chat.name.length > 0) data.name = chat.name;
+        if (leitura !== undefined) data.unreadMessages = leitura;
+        if (Object.keys(data).length === 0) continue;
+
+        try {
+          const { count } = await this.prismaRepository.chat.updateMany({
+            where: { instanceId: this.instanceId, remoteJid: chat.id },
+            data,
+          });
+
+          // So avisa quando era evento de LEITURA: no history sync das 920
+          // conversas um aviso por chat vira enxurrada de log.
+          if (count === 0 && leitura !== undefined) {
+            this.logger.log(
+              `chats.update sem linha correspondente: ${chat.id} instancia=${this.instanceId} data=${JSON.stringify(data)}`,
+            );
+          }
+        } catch (error) {
+          this.logger.error(`chats.update falhou em ${chat.id}: ${error?.toString()}`);
+        }
       }
     },
 
@@ -3676,13 +3733,38 @@ export class BaileysStartupService extends ChannelStartupService {
   public async markMessageAsRead(data: ReadMessageDto) {
     try {
       const keys: proto.IMessageKey[] = [];
-      data.readMessages.forEach((read) => {
-        if (isJidGroup(read.remoteJid) || isPnUser(read.remoteJid)) {
-          keys.push({ remoteJid: read.remoteJid, fromMe: read.fromMe, id: read.id });
-        }
-      });
-      await this.client.readMessages(keys);
-      return { message: 'Read messages', read: 'success' };
+
+      for (const read of data?.readMessages ?? []) {
+        const jid = read?.remoteJid;
+
+        // PLANETA · forma POSITIVA, com @lid incluido.
+        // A forma negativa do PR 2418 upstream (!isJidBroadcast && !isJidNewsletter)
+        // deixa passar numero cru sem dominio, @bot, @c.us e @hosted, porque o
+        // readMessageSchema tipa remoteJid como string sem formato. Aqui o conjunto
+        // e exatamente o que existe nesta base: @s.whatsapp.net, @lid e @g.us.
+        // O filtro original descartava @lid em silencio, e @lid e 67,6% das 920
+        // conversas desta instancia.
+        if (!isJidGroup(jid) && !isPnUser(jid) && !isLidUser(jid)) continue;
+
+        // O Baileys descarta TODA chave fromMe em aggregateMessageKeysNotFromMe
+        // antes de montar a stanza. Contar essas chaves em `sent` seria repetir o
+        // mesmo sucesso silencioso que este patch existe para acabar.
+        if (!read.id || read.fromMe === true) continue;
+
+        keys.push({ remoteJid: jid, fromMe: read.fromMe, id: read.id });
+      }
+
+      const skipped = (data?.readMessages?.length ?? 0) - keys.length;
+      if (skipped > 0) {
+        this.logger.log(`markMessageAsRead: ${skipped} de ${data?.readMessages?.length ?? 0} chave(s) descartada(s)`);
+      }
+
+      if (keys.length > 0) await this.client.readMessages(keys);
+
+      // `read` continua o literal 'success' de proposito: o painel ja compara
+      // === 'success'. A verdade nova vai em campos ADITIVOS, que e o que
+      // permite medir sem quebrar quem ja consome.
+      return { message: 'Read messages', read: 'success', sent: keys.length, skipped };
     } catch (error) {
       throw new InternalServerErrorException('Read messages fail', error.toString());
     }
@@ -3721,7 +3803,11 @@ export class BaileysStartupService extends ChannelStartupService {
         last_message = await this.getLastMessage(number);
       } else {
         last_message = data.lastMessage;
-        last_message.messageTimestamp = last_message?.messageTimestamp ?? Date.now();
+        // PLANETA: Date.now() e MILISSEGUNDOS e o WhatsApp quer SEGUNDOS. Sem a
+        // divisao o messageRange sai apontando para o ano 58.700 e a mutacao vira
+        // lixo · foi isso que fez a medicao de 29/08/2026 concluir que o app state
+        // desta instancia nao chegava ao aparelho, quando o defeito era a unidade.
+        last_message.messageTimestamp = last_message?.messageTimestamp ?? Math.floor(Date.now() / 1000);
         number = last_message?.key?.remoteJid;
       }
 
