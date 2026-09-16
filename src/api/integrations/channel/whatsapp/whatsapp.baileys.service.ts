@@ -85,6 +85,16 @@ import { fetchLatestWaWebVersion } from '@utils/fetchLatestWaWebVersion';
 import { makeProxyAgent, makeProxyAgentUndici } from '@utils/makeProxyAgent';
 import { getOnWhatsappCache, saveOnWhatsappCache } from '@utils/onWhatsappCache';
 import { status } from '@utils/renderStatus';
+
+// ── PLANETA · app state de leitura (markMessageAsRead) ──────────────────────
+const APP_STATE_COOLDOWN_MS = 30 * 60 * 1000; // disjuntor: 30 min sem tentar de novo
+const APP_STATE_INTERVALO_MS = 800; // ritmo minimo entre dois patches na mesma instancia
+const APP_STATE_MAX_POR_CHAMADA = 3; // teto de conversas por chamada HTTP
+// Chave de desligamento SEM rebuild: MARKREAD_APPSTATE=off deixa so recibo + banco.
+const appStateLigado = () => process.env.MARKREAD_APPSTATE !== 'off';
+// Conversa @lid sem par em telefone: patchar com o @lid cru escreve um indice NOVO
+// e permanente na colecao de app state da conta. Desligado por padrao.
+const lidCruPermitido = () => process.env.MARKREAD_APPSTATE_LID_CRU === 'true';
 import { sendTelemetry } from '@utils/sendTelemetry';
 import useMultiFileAuthStatePrisma from '@utils/use-multi-file-auth-state-prisma';
 import { AuthStateProvider } from '@utils/use-multi-file-auth-state-provider-files';
@@ -246,6 +256,8 @@ export class BaileysStartupService extends ChannelStartupService {
     this.authStateProvider = new AuthStateProvider(this.providerFiles);
   }
 
+  private appStateBloqueadoAte = 0;
+  private appStateUltimoPatchEm = 0;
   private authStateProvider: AuthStateProvider;
   private readonly msgRetryCounterCache: CacheStore = new NodeCache();
   private readonly userDevicesCache: CacheStore = new NodeCache({ stdTTL: 300000, useClones: false });
@@ -3733,41 +3745,278 @@ export class BaileysStartupService extends ChannelStartupService {
   public async markMessageAsRead(data: ReadMessageDto) {
     try {
       const keys: proto.IMessageKey[] = [];
+      const conversas = new Set<string>();
 
       for (const read of data?.readMessages ?? []) {
         const jid = read?.remoteJid;
-
-        // PLANETA · forma POSITIVA, com @lid incluido.
-        // A forma negativa do PR 2418 upstream (!isJidBroadcast && !isJidNewsletter)
-        // deixa passar numero cru sem dominio, @bot, @c.us e @hosted, porque o
-        // readMessageSchema tipa remoteJid como string sem formato. Aqui o conjunto
-        // e exatamente o que existe nesta base: @s.whatsapp.net, @lid e @g.us.
-        // O filtro original descartava @lid em silencio, e @lid e 67,6% das 920
-        // conversas desta instancia.
+        // PLANETA · forma POSITIVA, com @lid. A negativa do upstream deixa passar
+        // numero cru sem dominio, @bot, @c.us e @hosted.
         if (!isJidGroup(jid) && !isPnUser(jid) && !isLidUser(jid)) continue;
 
-        // O Baileys descarta TODA chave fromMe em aggregateMessageKeysNotFromMe
-        // antes de montar a stanza. Contar essas chaves em `sent` seria repetir o
-        // mesmo sucesso silencioso que este patch existe para acabar.
-        if (!read.id || read.fromMe === true) continue;
+        // A conversa entra na fila de app state MESMO quando a ultima mensagem e
+        // propria: marcar como lida no aparelho nao depende de haver recibo a enviar.
+        conversas.add(jid);
 
+        // O Baileys descarta toda chave fromMe em aggregateMessageKeysNotFromMe.
+        if (!read.id || read.fromMe === true) continue;
         keys.push({ remoteJid: jid, fromMe: read.fromMe, id: read.id });
       }
 
       const skipped = (data?.readMessages?.length ?? 0) - keys.length;
-      if (skipped > 0) {
-        this.logger.log(`markMessageAsRead: ${skipped} de ${data?.readMessages?.length ?? 0} chave(s) descartada(s)`);
-      }
 
+      // 1) Recibo · pinta o tique azul para QUEM MANDOU. Nao encosta no aparelho do dono.
       if (keys.length > 0) await this.client.readMessages(keys);
 
-      // `read` continua o literal 'success' de proposito: o painel ja compara
-      // === 'success'. A verdade nova vai em campos ADITIVOS, que e o que
-      // permite medir sem quebrar quem ja consome.
-      return { message: 'Read messages', read: 'success', sent: keys.length, skipped };
+      // 2) Mutacao de app state · e so isto que zera o contador no celular pareado.
+      const chats: any[] = [];
+      let n = 0;
+      for (const remoteJid of conversas) {
+        if (n >= APP_STATE_MAX_POR_CHAMADA) {
+          chats.push({ remoteJid, appStateStatus: 'teto', unreadMessages: await this.recountUnread([remoteJid]) });
+          continue;
+        }
+        n++;
+        chats.push(await this.syncChatReadState(remoteJid));
+      }
+
+      return { message: 'Read messages', read: 'success', sent: keys.length, skipped, chats };
     } catch (error) {
       throw new InternalServerErrorException('Read messages fail', error.toString());
     }
+  }
+
+  /**
+   * PLANETA · manda o patch markChatAsRead para os aparelhos e acerta o banco local.
+   * Uma conversa por chamada. NUNCA lanca: devolve o que deu certo e o que nao deu.
+   */
+  private async syncChatReadState(remoteJid: string): Promise<any> {
+    const out = {
+      remoteJid,
+      appStateJid: null as string | null,
+      appStateStatus: 'falhou' as string,
+      versaoAntes: null as number | null,
+      versaoDepois: null as number | null,
+      unreadMessages: 0,
+      error: undefined as string | undefined,
+    };
+
+    let tsLocal: number | null = null;
+    const jidsLocal = new Set<string>([remoteJid]);
+
+    try {
+      if (!appStateLigado()) {
+        out.appStateStatus = 'desligado';
+        return out;
+      }
+
+      if (Date.now() < this.appStateBloqueadoAte) {
+        out.appStateStatus = 'bloqueado';
+        out.error = 'disjuntor ligado por falha anterior de app state';
+        return out;
+      }
+
+      // A ancora TEM que ser a ultima mensagem RECEBIDA. getLastMessage() nao filtra
+      // fromMe e devolveria a resposta do operador: o aparelho aceita o patch, nao
+      // reclama, e nao zera nada. SQL cru pelo mesmo motivo dos outros metodos da
+      // classe (filtro por caminho de JSON no Prisma escorrega).
+      const rows = await this.prismaRepository.$queryRaw<
+        { key: any; participant: string | null; messageTimestamp: number }[]
+      >`
+        SELECT "key", "participant", "messageTimestamp"
+        FROM "Message"
+        WHERE "instanceId" = ${this.instanceId}
+          AND "key"->>'remoteJid' = ${remoteJid}
+          AND ("key"->>'fromMe')::boolean IS DISTINCT FROM true
+        ORDER BY "messageTimestamp" DESC
+        LIMIT 1
+      `;
+
+      const ancora = rows?.[0];
+      if (!ancora?.key?.id) {
+        out.appStateStatus = 'sem-ancora';
+        out.error = 'sem mensagem recebida para ancorar o patch';
+        return out;
+      }
+
+      let ts = Number(ancora.messageTimestamp);
+      if (ts > 1e11) ts = Math.floor(ts / 1000);
+      if (!ts || !Number.isFinite(ts)) {
+        out.appStateStatus = 'sem-ancora';
+        out.error = 'mensagem ancora sem timestamp utilizavel';
+        return out;
+      }
+      tsLocal = ts;
+
+      const appStateJid = await this.resolveAppStateJid(remoteJid, ancora.key);
+      if (!appStateJid) {
+        out.appStateStatus = 'lid-sem-par';
+        out.error = 'conversa @lid sem par em telefone e MARKREAD_APPSTATE_LID_CRU desligado';
+        return out;
+      }
+      out.appStateJid = appStateJid;
+      jidsLocal.add(appStateJid);
+
+      // O indice do patch e ['markChatAsRead', jid] cru. A key da faixa usa o MESMO
+      // endereco do indice, senao o aparelho procura a mensagem na conversa errada.
+      const chave: any = { id: ancora.key.id, remoteJid: appStateJid, fromMe: false };
+
+      if (isJidGroup(appStateJid)) {
+        // getMessageRange lanca Boom 400 em mensagem de grupo nao-propria sem participant.
+        const participant = ancora.key.participant || ancora.key.participantAlt || ancora.participant || null;
+        if (!participant) {
+          out.appStateStatus = 'sem-ancora';
+          out.error = 'mensagem de grupo sem participant na key';
+          return out;
+        }
+        chave.participant = jidNormalizedUser(participant);
+      }
+
+      // PRE-CONDICAO, e esta e a trava principal. Patch assinado sobre um LTHash
+      // zerado sai no fio com version 0, o servidor recusa com 409 DENTRO de um
+      // type=result que nem rc.9 nem rc14 inspecionam, e o Baileys AINDA ASSIM
+      // persiste version 1 localmente. Medir DEPOIS nao distingue nada: depois de
+      // qualquer chatModify que nao lance, a versao e sempre inicial+1. Entao a
+      // unica verificacao honesta e exigir versao >= 1 ANTES e +1 DEPOIS.
+      let versao = await this.lerVersaoAppState();
+      if (!versao) {
+        try {
+          await this.client.resyncAppState(['regular_low'], false);
+        } catch (e) {
+          this.logger.log(`app state: resync de regular_low falhou, ${e?.message ?? e}`);
+        }
+        versao = await this.lerVersaoAppState();
+      }
+      if (!versao) {
+        this.appStateBloqueadoAte = Date.now() + APP_STATE_COOLDOWN_MS;
+        out.appStateStatus = 'nao-sincronizado';
+        out.error = 'regular_low ausente ou na versao 0: patch seria recusado e escreveria lixo';
+        this.logger.log(`app state: regular_low nao sincronizada, patch de ${appStateJid} NAO enviado`);
+        return out;
+      }
+      out.versaoAntes = versao;
+
+      const espera = this.appStateUltimoPatchEm + APP_STATE_INTERVALO_MS - Date.now();
+      if (espera > 0) await new Promise((r) => setTimeout(r, espera));
+      this.appStateUltimoPatchEm = Date.now();
+
+      // Array de UM elemento: a faixa e ordenada do mais novo para o mais antigo e o
+      // ULTIMO elemento vira lastMessageTimestamp. Com um elemento so, primeiro e
+      // ultimo sao a mesma mensagem recebida, e as duas regras batem.
+      await this.client.chatModify(
+        { markRead: true, lastMessages: [{ key: chave, messageTimestamp: ts }] },
+        appStateJid,
+      );
+
+      out.versaoDepois = await this.lerVersaoAppState();
+      if (out.versaoDepois === out.versaoAntes + 1) {
+        out.appStateStatus = 'synced';
+      } else {
+        out.appStateStatus = 'unverified';
+        this.appStateBloqueadoAte = Date.now() + APP_STATE_COOLDOWN_MS;
+        this.logger.error(
+          `app state: regular_low foi de ${out.versaoAntes} para ${out.versaoDepois} no patch de ${appStateJid}, ` +
+            `provavel recusa 409 dentro do result, envio bloqueado por ${APP_STATE_COOLDOWN_MS / 60000} min`,
+        );
+      }
+    } catch (error) {
+      out.appStateStatus = 'falhou';
+      out.error = error?.message ?? String(error);
+      this.logger.error(`markMessageAsRead: falha ao sincronizar ${remoteJid}, ${out.error}`);
+    } finally {
+      // emitOwnEvents e false, entao o patch NAO volta como evento local. Sem
+      // escrever aqui o painel fica com o contador velho · e isso vale tambem
+      // quando o app state falhou: quem leu no painel leu.
+      try {
+        if (tsLocal) await this.markStoredMessagesRead(jidsLocal, tsLocal);
+        out.unreadMessages = await this.recountUnread(jidsLocal);
+      } catch (e) {
+        this.logger.error(`markMessageAsRead: falha ao acertar o banco de ${remoteJid}, ${e?.message ?? e}`);
+      }
+    }
+
+    return out;
+  }
+
+  /** Versao corrente de regular_low, ou null quando ausente, nula ou zero. */
+  private async lerVersaoAppState(): Promise<number | null> {
+    try {
+      const st: any = await this.client.authState.keys.get('app-state-sync-version', ['regular_low']);
+      const v = st?.regular_low?.version;
+      return typeof v === 'number' && v > 0 ? v : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Descobre por qual endereco o CELULAR indexa esta conversa no app state. */
+  private async resolveAppStateJid(remoteJid: string, ancoraKey: any): Promise<string | null> {
+    if (!isLidUser(remoteJid)) return createJid(remoteJid);
+
+    // 1. o proprio Baileys ja entregou o par na key da mensagem
+    const alt = ancoraKey?.remoteJidAlt;
+    if (alt && isPnUser(alt)) return jidNormalizedUser(alt);
+
+    // 2. mapa LID->PN do signal store. Devolve com sufixo de aparelho (:0), que o
+    //    jidNormalizedUser tira. Mandar o :0 no indice cria conversa fantasma.
+    try {
+      const pn = await (this.client as any).signalRepository?.lidMapping?.getPNForLID(remoteJid);
+      if (pn) return jidNormalizedUser(pn);
+    } catch {
+      // segue para a proxima fonte
+    }
+
+    // 3. cache de onWhatsApp da propria Evolution
+    try {
+      const cached = await this.prismaRepository.isOnWhatsapp.findFirst({ where: { lid: remoteJid } });
+      if (cached?.remoteJid) return jidNormalizedUser(createJid(cached.remoteJid));
+    } catch {
+      // segue
+    }
+
+    // 4. numero oculto: o @lid E o endereco canonico. Cada patch com @lid cru
+    //    escreve um indice NOVO e permanente na colecao compartilhada da conta,
+    //    entao so acontece se ligado de proposito, depois de medir quantas
+    //    conversas caem aqui (campo appStateStatus = 'lid-sem-par').
+    return lidCruPermitido() ? remoteJid : null;
+  }
+
+  private async markStoredMessagesRead(jids: Iterable<string>, timestamp: number): Promise<void> {
+    for (const jid of jids) {
+      await this.prismaRepository.$executeRaw`
+        UPDATE "Message"
+        SET "status" = ${status[4]}
+        WHERE "instanceId" = ${this.instanceId}
+          AND "key"->>'remoteJid' = ${jid}
+          AND ("key"->>'fromMe')::boolean IS DISTINCT FROM true
+          AND "messageTimestamp" <= ${timestamp}
+          AND ("status" IS NULL OR "status" = ${status[3]})
+      `;
+    }
+  }
+
+  /** Recontagem SEMPRE, com instanceId no filtro (o updateChatUnreadMessages nao tem). */
+  private async recountUnread(jids: Iterable<string>): Promise<number> {
+    let maior = 0;
+
+    for (const jid of jids) {
+      const rows = await this.prismaRepository.$queryRaw<{ count: number }[]>`
+        SELECT COUNT(*)::int AS count
+        FROM "Message"
+        WHERE "instanceId" = ${this.instanceId}
+          AND "key"->>'remoteJid' = ${jid}
+          AND ("key"->>'fromMe')::boolean IS DISTINCT FROM true
+          AND "status" = ${status[3]}
+      `;
+
+      const count = rows?.[0]?.count ?? 0;
+      if (count > maior) maior = count; // Math.max, nunca soma: @lid e PN sao a MESMA conversa
+      await this.prismaRepository.chat.updateMany({
+        where: { instanceId: this.instanceId, remoteJid: jid },
+        data: { unreadMessages: count },
+      });
+    }
+
+    return maior;
   }
 
   public async getLastMessage(number: string) {
@@ -3835,7 +4084,7 @@ export class BaileysStartupService extends ChannelStartupService {
         last_message = await this.getLastMessage(number);
       } else {
         last_message = data.lastMessage;
-        last_message.messageTimestamp = last_message?.messageTimestamp ?? Date.now();
+        last_message.messageTimestamp = last_message?.messageTimestamp ?? Math.floor(Date.now() / 1000);
         number = last_message?.key?.remoteJid;
       }
 
