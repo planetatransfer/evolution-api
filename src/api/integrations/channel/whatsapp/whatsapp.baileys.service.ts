@@ -3777,8 +3777,42 @@ export class BaileysStartupService extends ChannelStartupService {
 
         // O Baileys descarta toda chave fromMe em aggregateMessageKeysNotFromMe.
         if (!read.id || read.fromMe === true) continue;
-        keys.push({ remoteJid: jid, fromMe: read.fromMe, id: read.id });
+        const key: proto.IMessageKey = { remoteJid: jid, fromMe: read.fromMe, id: read.id };
+        if (read.participant) key.participant = read.participant;
+        keys.push(key);
       }
+
+      // PLANETA · recibo de GRUPO precisa dizer quem escreveu cada mensagem.
+      // aggregateMessageKeysNotFromMe agrupa por remoteJid + participant, e o
+      // sendReceipt de grupo sem participant nao vale para o WhatsApp: o dono lia o
+      // grupo no painel e a bolinha continuava no celular (16/09/2026). Quando quem
+      // chama nao manda o participant, ele vem do proprio banco do gateway.
+      const semAutor = keys.filter((k) => isJidGroup(k.remoteJid) && !k.participant).map((k) => k.id);
+      if (semAutor.length) {
+        try {
+          const rows = await this.prismaRepository.$queryRaw<{ id: string; participant: string | null; keyParticipant: string | null }[]>`
+            SELECT "key"->>'id' AS "id", "participant", "key"->>'participant' AS "keyParticipant"
+            FROM "Message"
+            WHERE "instanceId" = ${this.instanceId}
+              AND "key"->>'id' = ANY(${semAutor}::text[])
+          `;
+          const autorPorId = new Map<string, string>();
+          for (const r of rows) {
+            const autor = r.keyParticipant || r.participant;
+            if (r.id && autor) autorPorId.set(r.id, autor);
+          }
+          for (const k of keys) {
+            if (isJidGroup(k.remoteJid) && !k.participant && autorPorId.has(k.id)) k.participant = autorPorId.get(k.id);
+          }
+        } catch (e) {
+          this.logger.error(`recibo de grupo: nao consegui buscar o autor, ${e?.message ?? e}`);
+        }
+      }
+      // Recibo de grupo sem autor e descartado aqui, em vez de sair invalido.
+      const semParticipante = keys.filter((k) => isJidGroup(k.remoteJid) && !k.participant).length;
+      const keysValidas = keys.filter((k) => !isJidGroup(k.remoteJid) || !!k.participant);
+      keys.length = 0;
+      keys.push(...keysValidas);
 
       const skipped = (data?.readMessages?.length ?? 0) - keys.length;
 
@@ -3797,7 +3831,7 @@ export class BaileysStartupService extends ChannelStartupService {
         chats.push(await this.syncChatReadState(remoteJid));
       }
 
-      return { message: 'Read messages', read: 'success', sent: keys.length, skipped, chats };
+      return { message: 'Read messages', read: 'success', sent: keys.length, skipped, semParticipante, chats };
     } catch (error) {
       throw new InternalServerErrorException('Read messages fail', error.toString());
     }

@@ -65,6 +65,8 @@ class Key {
   id: string;
   fromMe: boolean;
   remoteJid: string;
+  /** PLANETA · quem escreveu, em grupo. Sem ele o recibo de grupo nao vale. */
+  participant?: string;
 }
 export class ReadMessageDto {
   readMessages: Key[];
