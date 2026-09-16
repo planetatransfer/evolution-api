@@ -2428,6 +2428,13 @@ export class BaileysStartupService extends ChannelStartupService {
       let mentions: string[];
       let contextInfo: any;
 
+      // PLANETA · mensagem encaminhada pelo painel. A Evolution 2.3.7 não tem
+      // rota de encaminhar, então o painel reenvia o conteúdo; sem esta marca
+      // o cliente recebe uma mensagem nova, sem o rótulo "Encaminhada". O
+      // Baileys junta este contextInfo ao da mensagem em texto, mídia, áudio
+      // e figurinha (generateWAMessageContent, 'contextInfo' in message).
+      const marcaDeEncaminhada = options?.forwarded ? { isForwarded: true, forwardingScore: 1 } : {};
+
       if (isJidGroup(sender)) {
         let group;
         try {
@@ -2463,10 +2470,12 @@ export class BaileysStartupService extends ChannelStartupService {
           quoted,
           null,
           group?.ephemeralDuration,
+          options?.forwarded ? { ...marcaDeEncaminhada } : undefined,
           // group?.participants,
         );
       } else {
         contextInfo = {
+          ...marcaDeEncaminhada,
           mentionedJid: [],
           groupMentions: [],
           //expiration: 7776000,
@@ -2714,6 +2723,7 @@ export class BaileysStartupService extends ChannelStartupService {
         linkPreview: data?.linkPreview,
         mentionsEveryOne: data?.mentionsEveryOne,
         mentioned: data?.mentioned,
+        forwarded: data?.forwarded,
       },
       isIntegration,
     );
@@ -2730,6 +2740,7 @@ export class BaileysStartupService extends ChannelStartupService {
         linkPreview: data?.linkPreview,
         mentionsEveryOne: data?.mentionsEveryOne,
         mentioned: data?.mentioned,
+        forwarded: data?.forwarded,
       },
     );
   }
@@ -3043,6 +3054,7 @@ export class BaileysStartupService extends ChannelStartupService {
         quoted: data?.quoted,
         mentionsEveryOne: data?.mentionsEveryOne,
         mentioned: data?.mentioned,
+        forwarded: data?.forwarded,
       },
     );
 
@@ -3065,6 +3077,7 @@ export class BaileysStartupService extends ChannelStartupService {
         quoted: data?.quoted,
         mentionsEveryOne: data?.mentionsEveryOne,
         mentioned: data?.mentioned,
+        forwarded: data?.forwarded,
       },
       isIntegration,
     );
@@ -3096,6 +3109,7 @@ export class BaileysStartupService extends ChannelStartupService {
         quoted: data?.quoted,
         mentionsEveryOne: data?.mentionsEveryOne,
         mentioned: data?.mentioned,
+        forwarded: data?.forwarded,
       },
       isIntegration,
     );
@@ -3295,7 +3309,7 @@ export class BaileysStartupService extends ChannelStartupService {
         const result = this.sendMessageWithTyping<AnyMessageContent>(
           data.number,
           { audio: convert, ptt: true, mimetype: 'audio/ogg; codecs=opus' },
-          { presence: 'recording', delay: data?.delay },
+          { presence: 'recording', delay: data?.delay, forwarded: data?.forwarded },
           isIntegration,
         );
 
@@ -3312,7 +3326,7 @@ export class BaileysStartupService extends ChannelStartupService {
         ptt: true,
         mimetype: 'audio/ogg; codecs=opus',
       },
-      { presence: 'recording', delay: data?.delay },
+      { presence: 'recording', delay: data?.delay, forwarded: data?.forwarded },
       isIntegration,
     );
   }
@@ -3500,6 +3514,7 @@ export class BaileysStartupService extends ChannelStartupService {
         quoted: data?.quoted,
         mentionsEveryOne: data?.mentionsEveryOne,
         mentioned: data?.mentioned,
+        forwarded: data?.forwarded,
       },
     );
   }
@@ -3523,6 +3538,7 @@ export class BaileysStartupService extends ChannelStartupService {
         quoted: data?.quoted,
         mentionsEveryOne: data?.mentionsEveryOne,
         mentioned: data?.mentioned,
+        forwarded: data?.forwarded,
       },
     );
   }

@@ -14,6 +14,8 @@ export class Options {
   mentionsEveryOne?: boolean;
   mentioned?: string[];
   webhookUrl?: string;
+  /** PLANETA · marca a mensagem como encaminhada no aparelho de quem recebe. */
+  forwarded?: boolean;
 }
 
 export class MediaMessage {
@@ -45,6 +47,8 @@ export class Metadata {
   mentioned?: string[];
   encoding?: boolean;
   notConvertSticker?: boolean;
+  /** PLANETA · marca a mensagem como encaminhada no aparelho de quem recebe. */
+  forwarded?: boolean;
 }
 
 export class SendTextDto extends Metadata {
