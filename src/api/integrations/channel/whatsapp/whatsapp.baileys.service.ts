@@ -741,6 +741,23 @@ export class BaileysStartupService extends ChannelStartupService {
       this.sendDataWebhook(Events.CALL, payload, true, ['websocket']);
     });
 
+    /* Confirma a stanza <status> de primeiro nivel (os Status dos contatos).
+       Desde o fim de setembro de 2026 o WhatsApp manda essa stanza, e o Baileys
+       rc.9 nao tem quem a confirme. Uns 50 minutos depois o servidor encerra o
+       fluxo com stream:error apontando o ack que faltou (class=status), e na
+       volta reentrega a MESMA stanza. Enquanto ela nao e confirmada, a fila do
+       aparelho fica presa atras dela: a instancia segue "open", o envio sai, e
+       nenhuma mensagem nem recibo entra. Reiniciar a instancia nao resolve.
+       Medido no Planeta em 10/11/2026: 13h sem entrada, 10 envios sem recibo.
+       Ack simples, sem codigo de erro (um NACK deixa a stanza pendente). O
+       Status em si a Evolution ignora (readStatus false), entao nada se perde.
+       Baileys #2858 e evolution-api #2778. Sai daqui quando o Baileys tratar. */
+    this.client.ws.on('CB:status', (node) => {
+      this.client.sendMessageAck(node).catch((error) => {
+        this.logger.error(['Falha ao confirmar stanza status', error?.message]);
+      });
+    });
+
     this.phoneNumber = number;
 
     return this.client;
