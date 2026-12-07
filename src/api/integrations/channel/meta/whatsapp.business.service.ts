@@ -1009,7 +1009,9 @@ export class BusinessStartupService extends ChannelStartupService {
             to: number.replace(/\D/g, ''),
             text: {
               body: message['conversation'],
-              preview_url: Boolean(options?.linkPreview),
+              // Cloud API defaults to no preview when this field is omitted.
+              // Enable it for every text link unless the caller explicitly opts out.
+              preview_url: options?.linkPreview !== false,
             },
           };
           quoted ? (content.context = { message_id: quoted.id }) : content;
